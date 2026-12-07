@@ -8,8 +8,18 @@
  * SETUP: see the steps in the chat. Script Properties needed:
  *   SHOPIFY_SHOP       e.g. your-store.myshopify.com
  *   DRIVE_FOLDER_ID    the ID at the end of the Drive folder URL
- *   VENDORS            product vendors to include, separated by | or new lines,
- *                      e.g.  Vendor One|Vendor Two|Vendor Three
+ *   VENDORS            product vendors to include, separated by | or new lines.
+ *                      Add =Distributor after a vendor to show its distributor:
+ *                      e.g.  Vendor One=Distributor A|Vendor Two|Vendor Three=Distributor B
+ *                      (the distributor becomes a column and the tab-name prefix,
+ *                      e.g. a tab called "Distributor A - Vendor One")
+ *   SKU_MERGES         optional. Old SKU > new SKU pairs, separated by | or new
+ *                      lines, e.g.  OLD-1>NEW-1|OLD-2>NEW-2
+ *                      The old SKU's weekly sales and on-hand are added to the
+ *                      new SKU's row and the old row is dropped. The merge happens
+ *                      even if the new SKU has no sales or is not in Shopify yet.
+ *                      Optionally set the row's title with =Title after the pair:
+ *                      OLD-1>NEW-1=Product title for the new size
  * Optional: REPORT_NAME (default "Product Sales - Last 90 Days"),
  *           TIMEZONE (default America/Vancouver).
  *   plus ONE of:
@@ -82,6 +92,12 @@ function mondayOf_(dateStr) {
   return d.toISOString().slice(0, 10);
 }
 
+// Column layout (1-based): fixed columns, then one column per week, then Total.
+const COL = {
+  VENDOR: 1, DISTRIBUTOR: 2, TITLE: 3, SKU: 4, TYPE: 5, ANIMAL: 6,
+  MIN: 7, MAX: 8, AVG: 9, LAST4: 10, SUGG: 11, ONHAND: 12, FIRST_WEEK: 13
+};
+
 /** Monday dates covering the window, oldest to newest. */
 function weekList_(sinceStr, untilStr) {
   const weeks = [];
@@ -109,10 +125,93 @@ function inventoryLookup_(levels) {
 }
 
 /**
+ * Parse the VENDORS text: names separated by | or new lines, optionally
+ * "Vendor=Distributor". Returns {names:[...], distributorByVendor:{...}}.
+ */
+function parseVendors_(text) {
+  const names = [], distributorByVendor = {};
+  String(text || '').split(/\s*[|\n]\s*/).forEach(function (entry) {
+    const e = entry.trim();
+    if (!e) return;
+    const i = e.indexOf('=');
+    const vendor = (i === -1 ? e : e.slice(0, i)).trim();
+    const dist = i === -1 ? '' : e.slice(i + 1).trim();
+    if (!vendor) return;
+    names.push(vendor);
+    if (dist) distributorByVendor[vendor] = dist;
+  });
+  return { names: names, distributorByVendor: distributorByVendor };
+}
+
+/** Parse SKU_MERGES text "OLD>NEW|OLD>NEW=Optional title" into [{from, to, title}]. */
+function parseSkuMerges_(text) {
+  const out = [];
+  String(text || '').split(/\s*[|\n]\s*/).forEach(function (entry) {
+    const e = entry.trim();
+    if (!e) return;
+    const eq = e.indexOf('=');
+    const pair = (eq === -1 ? e : e.slice(0, eq)).trim();
+    const title = eq === -1 ? '' : e.slice(eq + 1).trim();
+    const parts = pair.split('>').map(function (x) { return x.trim(); });
+    if (parts.length !== 2 || !parts[0] || !parts[1] || parts[0] === parts[1]) {
+      throw new Error('SKU_MERGES entries must look like OLD-SKU>NEW-SKU (optionally =Title). Bad entry: "' + e + '"');
+    }
+    out.push({ from: parts[0], to: parts[1], title: title });
+  });
+  return out;
+}
+
+/** Tab name: "Distributor - Vendor" when a distributor is set, otherwise the vendor. */
+function tabName_(vendor, distributor) {
+  return distributor ? distributor + ' - ' + vendor : vendor;
+}
+
+/**
+ * Combine each old SKU into its new SKU: weekly sales are added, on-hand is
+ * old + new (looked up by SKU), and the old row is removed. If the new SKU has
+ * no sales row, a row is created for it from the old row's sales, so the merge
+ * always happens. That row's title is the one set in SKU_MERGES, else the title
+ * Shopify has for the new SKU, else the old row's title (noted in the log).
+ * Nothing happens if neither SKU has a sales row. Mutates and returns the array.
+ */
+function mergeProducts_(products, merges, onHandBySku, titleBySku, nWeeks, log) {
+  log = log || function () {};
+  merges.forEach(function (m) {
+    const olds = products.filter(function (p) { return p.sku === m.from; });
+    let target = products.filter(function (p) { return p.sku === m.to; })[0];
+    if (!olds.length && !target) return;                 // neither sold in this window
+    if (!target) {
+      const base = olds[0];
+      const fromShopify = titleBySku && titleBySku[m.to];
+      const title = m.title || fromShopify || base.title;
+      if (!m.title && !fromShopify) {
+        log('SKU merge ' + m.from + '>' + m.to + ': ' + m.to + ' has no title yet (not in Shopify), using the old title "' + base.title + '". Add =Title to the SKU_MERGES entry to set one.');
+      }
+      target = {
+        vendor: base.vendor, distributor: base.distributor, title: title, sku: m.to,
+        type: base.type, animal: animalOf_(title),
+        weekVals: base.weekVals.map(function () { return 0; }), onHand: 0
+      };
+      products.push(target);
+    }
+    olds.forEach(function (o) {
+      o.weekVals.forEach(function (v, i) { target.weekVals[i] += v; });
+      products.splice(products.indexOf(o), 1);
+    });
+    target.onHand = (onHandBySku[m.to] || 0) + (onHandBySku[m.from] || 0);
+    log('SKU merge ' + m.from + '>' + m.to + ': combined into "' + target.title + '".');
+  });
+  return products;
+}
+
+/**
  * salesRows: [{vendor,title,sku,type,day,qty}]
+ * opts (all optional): {distributorByVendor, merges, titleBySku, log}
  * returns product rows sorted by Animal, Type, Title.
  */
-function buildProducts_(salesRows, onHandBySku, weeks, vendorNames, includeBlankSku) {
+function buildProducts_(salesRows, onHandBySku, weeks, vendorNames, includeBlankSku, opts) {
+  opts = opts || {};
+  const distributorByVendor = opts.distributorByVendor || {};
   const allow = {};
   vendorNames.forEach(function (v) { allow[v] = true; });
   const idx = {};
@@ -128,7 +227,8 @@ function buildProducts_(salesRows, onHandBySku, weeks, vendorNames, includeBlank
     let p = byKey[key];
     if (!p) {
       p = byKey[key] = {
-        vendor: r.vendor, title: r.title, sku: r.sku, type: '',
+        vendor: r.vendor, distributor: distributorByVendor[r.vendor] || '',
+        title: r.title, sku: r.sku, type: '',
         animal: animalOf_(r.title),
         weekVals: weeks.map(function () { return 0; }), onHand: 0
       };
@@ -142,6 +242,9 @@ function buildProducts_(salesRows, onHandBySku, weeks, vendorNames, includeBlank
     p.onHand = (p.sku in onHandBySku) ? onHandBySku[p.sku] : 0;
     return p;
   });
+  if (opts.merges && opts.merges.length) {
+    mergeProducts_(products, opts.merges, onHandBySku, opts.titleBySku || {}, weeks.length, opts.log);
+  }
   products.sort(function (a, b) {
     return cmp_(a.animal, b.animal) || cmp_(a.type, b.type) || cmp_(a.title, b.title) || cmp_(a.sku, b.sku);
   });
@@ -159,18 +262,19 @@ function colLetter_(n) {
 /** 2D array (header + rows) for one tab. Formulas are strings starting with "=". */
 function tabValues_(products, weeks) {
   const W = weeks.length;
-  const first = colLetter_(12), last = colLetter_(11 + W);
-  const last4 = colLetter_(Math.max(12, 11 + W - 3));
-  const header = ['Vendor', 'Product title', 'SKU', 'Type', 'Animal', 'Min/Wk', 'Max/Wk',
+  const L = colLetter_;
+  const firstWeek = L(COL.FIRST_WEEK), lastWeek = L(COL.FIRST_WEEK + W - 1);
+  const last4First = L(Math.max(COL.FIRST_WEEK, COL.FIRST_WEEK + W - 4));
+  const header = ['Vendor', 'Distributor', 'Product title', 'SKU', 'Type', 'Animal', 'Min/Wk', 'Max/Wk',
                   'Avg/Wk', 'Last 4 Wks', 'Suggested Mins', 'On-hand Inv']
                  .concat(weeks, ['Total']);
   const rows = products.map(function (p, i) {
     const r = i + 2;
-    const wk = first + r + ':' + last + r;
-    return [p.vendor, p.title, p.sku, p.type, p.animal,
+    const wk = firstWeek + r + ':' + lastWeek + r;
+    return [p.vendor, p.distributor || '', p.title, p.sku, p.type, p.animal,
             '=MIN(' + wk + ')', '=MAX(' + wk + ')', '=AVERAGE(' + wk + ')',
-            '=SUM(' + last4 + r + ':' + last + r + ')',
-            '=G' + r + '+H' + r, p.onHand]
+            '=SUM(' + last4First + r + ':' + lastWeek + r + ')',
+            '=' + L(COL.MAX) + r + '+' + L(COL.AVG) + r, p.onHand]
            .concat(p.weekVals, ['=SUM(' + wk + ')']);
   });
   return [header].concat(rows);
@@ -197,11 +301,16 @@ function shop_() {
   return s;
 }
 
-/** Vendors to include, from the VENDORS script property (separated by | or new lines). */
-function vendors_() {
-  const list = prop_('VENDORS').split(/\s*[|\n]\s*/).map(function (v) { return v.trim(); }).filter(Boolean);
-  if (!list.length) throw new Error('Set the VENDORS script property, e.g.  Vendor One|Vendor Two|Vendor Three');
-  return list;
+/** Vendors (and optional distributors) from the VENDORS script property. */
+function vendorConfig_() {
+  const cfg = parseVendors_(prop_('VENDORS'));
+  if (!cfg.names.length) throw new Error('Set the VENDORS script property, e.g.  Vendor One=Distributor A|Vendor Two|Vendor Three');
+  return cfg;
+}
+
+/** Optional SKU merges from the SKU_MERGES script property. */
+function skuMerges_() {
+  return parseSkuMerges_(prop_('SKU_MERGES'));
 }
 
 function getToken_() {
@@ -292,18 +401,22 @@ function fetchSales_(sinceStr, untilStr) {
   return out;
 }
 
-/** All variant inventory levels: [{sku, onHand}] (one entry per location). */
+/**
+ * All variants: {levels:[{sku,onHand}] (one per location), titles:{sku: product title}}.
+ */
 function fetchInventory_() {
   const q = 'query($cursor:String){ productVariants(first:20, after:$cursor){ ' +
-    'pageInfo{ hasNextPage endCursor } nodes{ sku inventoryItem{ inventoryLevels(first:5){ nodes{ ' +
+    'pageInfo{ hasNextPage endCursor } nodes{ sku product{ title } inventoryItem{ inventoryLevels(first:5){ nodes{ ' +
     'quantities(names:["on_hand"]){ name quantity } } } } } } }';
-  const levels = [];
+  const levels = [], titles = {};
   let cursor = null;
   do {
     const data = shopifyGraphQL_(q, { cursor: cursor });
     const pv = data.productVariants;
     pv.nodes.forEach(function (v) {
-      if (!v.sku || !v.inventoryItem) return;
+      if (!v.sku) return;
+      if (v.product && v.product.title && !(v.sku in titles)) titles[v.sku] = v.product.title;
+      if (!v.inventoryItem) return;
       v.inventoryItem.inventoryLevels.nodes.forEach(function (lv) {
         lv.quantities.forEach(function (qt) {
           if (qt.name === 'on_hand') levels.push({ sku: v.sku, onHand: qt.quantity });
@@ -312,7 +425,7 @@ function fetchInventory_() {
     });
     cursor = pv.pageInfo.hasNextPage ? pv.pageInfo.endCursor : null;
   } while (cursor);
-  return levels;
+  return { levels: levels, titles: titles };
 }
 
 // ============================ GOOGLE SHEET OUTPUT ==========================
@@ -337,7 +450,7 @@ function writeTab_(ss, tabName, products, weeks) {
 
   // Text columns/headers first so SKUs and week dates are not auto-converted.
   sheet.getRange(1, 1, 1, nCols).setNumberFormat('@');
-  sheet.getRange(1, 1, nRows, 5).setNumberFormat('@');
+  sheet.getRange(1, 1, nRows, COL.ANIMAL).setNumberFormat('@');
   sheet.getRange(1, 1, nRows, nCols).setValues(values);
 
   // Match the original report's font
@@ -348,29 +461,32 @@ function writeTab_(ss, tabName, products, weeks) {
     .setBackground(CONFIG.HEADER_FILL).setHorizontalAlignment('center').setWrap(true);
 
   if (nRows > 1) {
-    // Column J fill, centered F onward, integer format on week + Total columns
-    sheet.getRange(2, 10, nRows - 1, 1).setBackground(CONFIG.J_COLUMN_FILL);
-    sheet.getRange(2, 6, nRows - 1, nCols - 5).setHorizontalAlignment('center');
-    sheet.getRange(2, 8, nRows - 1, 1).setNumberFormat('0');    // Avg/Wk
-    sheet.getRange(2, 10, nRows - 1, 1).setNumberFormat('0');   // Suggested Mins
-    sheet.getRange(2, 12, nRows - 1, W + 1).setNumberFormat('0');
+    // Suggested Mins fill, centered from Min/Wk onward, whole-number formats
+    sheet.getRange(2, COL.SUGG, nRows - 1, 1).setBackground(CONFIG.J_COLUMN_FILL);
+    sheet.getRange(2, COL.MIN, nRows - 1, nCols - COL.MIN + 1).setHorizontalAlignment('center');
+    sheet.getRange(2, COL.AVG, nRows - 1, 1).setNumberFormat('0');    // Avg/Wk
+    sheet.getRange(2, COL.SUGG, nRows - 1, 1).setNumberFormat('0');   // Suggested Mins
+    sheet.getRange(2, COL.FIRST_WEEK, nRows - 1, W + 1).setNumberFormat('0');
     // Yellow when on-hand < round(suggested mins)
+    const onHandCol = colLetter_(COL.ONHAND), suggCol = colLetter_(COL.SUGG);
     const rule = SpreadsheetApp.newConditionalFormatRule()
-      .whenFormulaSatisfied('=$K2<ROUND($J2,0)')
+      .whenFormulaSatisfied('=$' + onHandCol + '2<ROUND($' + suggCol + '2,0)')
       .setBackground(CONFIG.LOW_STOCK_FILL)
-      .setRanges([sheet.getRange(2, 11, nRows - 1, 1)])
+      .setRanges([sheet.getRange(2, COL.ONHAND, nRows - 1, 1)])
       .build();
     sheet.setConditionalFormatRules([rule]);
   }
 
-  // Widths: original Excel widths (A 15, B 70, C-K 10, weeks 11, Total 12)
-  // converted to pixels so they come out the same after export to Excel.
+  // Widths: original Excel widths (vendor 15, distributor 15, title 70, the rest
+  // 10, weeks 11, Total 12) converted to pixels so they come out the same after
+  // export to Excel.
   const px = function (excelWidth) { return Math.round(excelWidth * CONFIG.PX_PER_EXCEL_CHAR); };
-  sheet.setColumnWidth(1, px(15));
-  sheet.setColumnWidth(2, px(70));
-  sheet.setColumnWidths(3, 9, px(10));      // C..K
-  sheet.setColumnWidths(12, W, px(11));     // week columns
-  sheet.setColumnWidth(12 + W, px(12));     // Total
+  sheet.setColumnWidth(COL.VENDOR, px(15));
+  sheet.setColumnWidth(COL.DISTRIBUTOR, px(15));
+  sheet.setColumnWidth(COL.TITLE, px(70));
+  sheet.setColumnWidths(COL.SKU, COL.ONHAND - COL.SKU + 1, px(10));   // SKU .. On-hand
+  sheet.setColumnWidths(COL.FIRST_WEEK, W, px(11));                    // week columns
+  sheet.setColumnWidth(COL.FIRST_WEEK + W, px(12));                    // Total
   return sheet;
 }
 
@@ -402,13 +518,23 @@ function buildReport() {
   const since = addDays_(today, -CONFIG.DAYS_BACK);
   const weeks = weekList_(since, today);
 
+  const vendorCfg = vendorConfig_();
+  const merges = skuMerges_();
   const sales = fetchSales_(since, today);
-  const onHand = inventoryLookup_(fetchInventory_());
-  const products = buildProducts_(sales, onHand, weeks, vendors_(), CONFIG.INCLUDE_BLANK_SKU);
+  const inventory = fetchInventory_();
+  const onHand = inventoryLookup_(inventory.levels);
+  const products = buildProducts_(sales, onHand, weeks, vendorCfg.names, CONFIG.INCLUDE_BLANK_SKU, {
+    distributorByVendor: vendorCfg.distributorByVendor,
+    merges: merges,
+    titleBySku: inventory.titles,
+    log: function (msg) { Logger.log(msg); }
+  });
   if (!products.length) throw new Error('No sales rows returned; leaving the existing report untouched.');
 
-  const vendors = Array.from(new Set(products.map(function (p) { return p.vendor; })))
-    .sort(function (a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0; });
+  // One tab per vendor, named "Distributor - Vendor" (or just the vendor), sorted by tab name.
+  const tabs = Array.from(new Set(products.map(function (p) { return p.vendor; })))
+    .map(function (v) { return { vendor: v, name: tabName_(v, vendorCfg.distributorByVendor[v] || '') }; })
+    .sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0; });
 
   // One file per day, e.g. "Product Sales - Last 90 Days - 2026-11-13". Re-running
   // on the same day updates that day's file instead of making a duplicate.
@@ -416,8 +542,8 @@ function buildReport() {
   // Rebuild: park on a temp sheet, drop old tabs, write the new ones.
   const tmp = ss.insertSheet('tmp_rebuild');
   ss.getSheets().forEach(function (s) { if (s.getName() !== 'tmp_rebuild') ss.deleteSheet(s); });
-  vendors.forEach(function (v) {
-    writeTab_(ss, v, products.filter(function (p) { return p.vendor === v; }), weeks);
+  tabs.forEach(function (t) {
+    writeTab_(ss, t.name, products.filter(function (p) { return p.vendor === t.vendor; }), weeks);
   });
   writeTab_(ss, 'Sales by SKU', products, weeks);
   ss.deleteSheet(tmp);
@@ -437,5 +563,6 @@ function installDailyTrigger() {
 
 // Allow testing the pure logic in Node.
 if (typeof module !== 'undefined') {
-  module.exports = { addDays_, mondayOf_, weekList_, animalOf_, inventoryLookup_, buildProducts_, tabValues_, colLetter_ };
+  module.exports = { addDays_, mondayOf_, weekList_, animalOf_, inventoryLookup_, buildProducts_, mergeProducts_,
+                     parseVendors_, parseSkuMerges_, tabName_, tabValues_, colLetter_, COL };
 }
